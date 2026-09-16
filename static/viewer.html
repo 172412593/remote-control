@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>LanFlow - 远程控制工作台</title>
+  <link rel="stylesheet" href="/static/style.css?v=20260916-3">
+  <style>
+    body {
+      background: #000;
+      overflow: hidden;
+      margin: 0;
+      padding: 0;
+      width: 100vw;
+      min-height: 100svh;
+      height: 100dvh;
+    }
+    #loading-overlay {
+      position: fixed;
+      inset: 0;
+      background: #090d16;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      z-index: 5000;
+      color: #e2e8f0;
+    }
+    .spinner {
+      width: 50px;
+      height: 50px;
+      border: 4px solid rgba(59, 130, 246, 0.2);
+      border-top-color: #3b82f6;
+      border-radius: 50%;
+      animation: spin 1s linear infinite;
+      margin-bottom: 20px;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+  </style>
+</head>
+<body class="viewer-page">
+  <!-- 加载状态 -->
+  <div id="loading-overlay">
+    <div class="spinner"></div>
+    <h2 id="loading-text">正在通过 UDP 建立超低延迟直连通道...</h2>
+    <p style="color: #94a3b8; font-size: 0.85rem; margin-top: 8px;" id="loading-subtext">目标节点: 连接中...</p>
+  </div>
+
+  <!-- 远程画面与声音载体 -->
+  <div id="remote-container">
+    <video id="remoteVideo" autoplay playsinline></video>
+    <div id="remoteCursor" aria-hidden="true"></div>
+  </div>
+
+  <!-- 悬浮控制工具栏 -->
+  <div class="floating-toolbar" id="toolbar">
+    <div class="stat-badge">
+      <span style="color: #4ade80;">●</span>
+      <span id="stat-target">...</span>
+    </div>
+    <div class="stat-badge">
+      <span>UDP 延时:</span>
+      <span id="stat-rtt" style="color: #38bdf8;">-- ms</span>
+    </div>
+    <div class="stat-badge">
+      <span>帧率:</span>
+      <span id="stat-fps" style="color: #facc15;">-- FPS</span>
+    </div>
+    <div class="readonly-badge" id="readonly-badge" hidden>👁️ 只读观看</div>
+
+    <label class="monitor-picker" title="切换被控端显示器">
+      <span aria-hidden="true">🖥️</span>
+      <select id="monitor-select" aria-label="切换显示器">
+        <option value="">显示器加载中...</option>
+      </select>
+    </label>
+
+    <button class="tool-btn" id="audio-toggle-btn" onclick="toggleAudio()" title="切换音频">
+      <span id="audio-icon">🔊</span>
+    </button>
+
+    <button class="tool-btn" data-control-only onclick="sendSpecial('win_d')" title="显示桌面 (Win+D)">
+      🖥️ <span class="tool-label">桌面</span>
+    </button>
+
+    <button class="tool-btn" data-control-only onclick="sendSpecial('task_manager')" title="打开任务管理器 (Ctrl+Shift+Esc)">
+      ⚙️ <span class="tool-label">任务管理</span>
+    </button>
+
+    <button class="tool-btn" data-control-only onclick="sendSpecial('alt_tab')" title="窗口切换 (Alt+Tab)">
+      🔀 <span class="tool-label">切换</span>
+    </button>
+
+    <button class="tool-btn" onclick="toggleFullscreen()" title="全屏模式 (F11)">
+      ⛶ <span class="tool-label">全屏</span>
+    </button>
+
+    <button class="tool-btn" id="toolbar-collapse-btn" title="隐藏控制面板">
+      ◀ <span class="tool-label">隐藏</span>
+    </button>
+
+    <button class="tool-btn danger" onclick="disconnect()" title="退出控制">
+      ✕ <span class="tool-label">断开</span>
+    </button>
+  </div>
+
+  <button id="toolbar-reveal" class="floating-reveal" type="button" aria-label="显示控制面板" title="显示控制面板">
+    🛠️
+  </button>
+
+  <script src="/static/viewer.js?v=20260916-24"></script>
+</body>
+</html>

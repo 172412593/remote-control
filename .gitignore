@@ -1,0 +1,29 @@
+# Rust build output
+/target/
+
+# Local test and stress logs
+/*.log
+*.stdout.log
+*.stderr.log
+
+# Visual Studio / WDK generated output
+**/x64/
+**/Debug/
+**/Release/
+**/*.tlog/
+*.obj
+*.pdb
+*.lib
+*.exp
+*.ipdb
+*.iobj
+*.recipe
+*.lastbuildstate
+*.lastcodeanalysissucceeded
+
+# Duplicate copied driver package kept outside the clean Rust snapshot
+/driver/驱动/
+/driver/驱动.zip
+
+# The Rust implementation is the maintained version in this repository.
+/python-version/

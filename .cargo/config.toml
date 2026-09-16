@@ -1,0 +1,4 @@
+# audiopus_sys bundles an older Opus CMake project. CMake 4.x requires an
+# explicit minimum policy version for that project to configure successfully.
+[env]
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"

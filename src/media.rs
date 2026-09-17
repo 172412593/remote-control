@@ -632,15 +632,32 @@ pub fn spawn_video_pump(
                     })
                     .ok();
                 }
-                gpu_converter.as_mut().and_then(|converter| {
+                if let Some(converter) = gpu_converter.as_mut() {
                     match converter.convert(&gpu_frame.texture.0) {
-                        Ok(nv12) => encoder.as_mut().and_then(|encoder| encoder.encode_gpu(&nv12.0)),
+                        Ok(nv12) => {
+                            let encoded = encoder
+                                .as_mut()
+                                .and_then(|encoder| encoder.encode_gpu(&nv12.0));
+                            if encoded.is_none() {
+                                // The capture worker will rebuild a CPU
+                                // staging session. This keeps compatibility
+                                // with MFTs or drivers that expose hardware
+                                // H.264 but reject D3D11 surface input.
+                                capture.disable_gpu_capture();
+                            }
+                            encoded
+                        }
                         Err(error) => {
                             warn!("D3D11 GPU BGRA to NV12 conversion failed: {error}");
+                            capture.disable_gpu_capture();
+                            gpu_converter = None;
                             None
                         }
                     }
-                })
+                } else {
+                    capture.disable_gpu_capture();
+                    None
+                }
             } else {
                 let pixels = if frame.width == out_w && frame.height == out_h {
                     frame.pixels.as_slice()

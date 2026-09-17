@@ -1,4 +1,3 @@
-use log::debug;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -150,7 +149,7 @@ impl InputController {
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
             ),
-            _ => debug!("Ignoring unknown input event: {event_type}"),
+            _ => {}
         }
     }
 

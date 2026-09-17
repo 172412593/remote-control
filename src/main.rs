@@ -20,8 +20,12 @@ use rtc::interceptor::Registry;
 use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::os::windows::io::AsRawSocket;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,7 +37,13 @@ use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
     RTCConfigurationBuilder, RTCIceGatheringState, RTCPeerConnectionState, RTCSessionDescription,
 };
-use webrtc::runtime::{Runtime, Sender, channel, default_runtime};
+use webrtc::runtime::{
+    AsyncInterval, AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket, JoinHandle, Runtime, Sender,
+    channel, default_runtime,
+};
+use windows_sys::Win32::Networking::WinSock::{
+    IP_DONTFRAGMENT, IPPROTO_IP, SOCKET_ERROR, setsockopt,
+};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -43,6 +53,127 @@ const DEFAULT_BITRATE: u32 = 20_000_000;
 const MIN_BITRATE: u32 = 2_000_000;
 const MAX_BITRATE: u32 = 100_000_000;
 const MAX_SESSION_ID_LEN: usize = 128;
+
+fn route_local_ip(peer_ip: IpAddr) -> Option<IpAddr> {
+    let bind_addr = if peer_ip.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = UdpSocket::bind(bind_addr).ok()?;
+    socket.connect(SocketAddr::new(peer_ip, 1)).ok()?;
+    let local_ip = socket.local_addr().ok()?.ip();
+    (!local_ip.is_unspecified() && !local_ip.is_loopback()).then_some(local_ip)
+}
+
+fn is_tailscale_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let octets = ip.octets();
+            octets[0] == 100 && (octets[1] & 0xc0) == 0x40
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+fn allow_tailscale_fragmentation(socket: &UdpSocket) {
+    let Ok(local_addr) = socket.local_addr() else {
+        return;
+    };
+    if !is_tailscale_ip(local_addr.ip()) {
+        return;
+    }
+
+    // Tailscale commonly exposes an MTU of 1280. Quinn enables IP_DONTFRAGMENT
+    // on every Windows UDP socket, which turns an oversized DTLS/RTP datagram
+    // into WSAEMSGSIZE (10040) instead of allowing the path to fragment it.
+    let value: u32 = 0;
+    let result = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as usize,
+            IPPROTO_IP,
+            IP_DONTFRAGMENT,
+            &value as *const _ as _,
+            std::mem::size_of_val(&value) as _,
+        )
+    };
+    if result == SOCKET_ERROR {
+        return;
+    }
+}
+
+#[derive(Debug)]
+struct LanflowRuntime {
+    inner: Arc<dyn Runtime>,
+}
+
+impl Runtime for LanflowRuntime {
+    fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) -> Box<dyn JoinHandle> {
+        self.inner.spawn(future)
+    }
+
+    fn spawn_reactor(
+        &self,
+        reactor_pool_size: usize,
+        future: Pin<Box<dyn Future<Output = ()> + Send>>,
+    ) -> Box<dyn JoinHandle> {
+        self.inner.spawn_reactor(reactor_pool_size, future)
+    }
+
+    fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+        let tailscale_socket = socket
+            .local_addr()
+            .ok()
+            .filter(|addr| is_tailscale_ip(addr.ip()))
+            .and_then(|_| socket.try_clone().ok());
+        let wrapped = self.inner.wrap_udp_socket(socket)?;
+        if let Some(tailscale_socket) = tailscale_socket {
+            allow_tailscale_fragmentation(&tailscale_socket);
+        }
+        Ok(wrapped)
+    }
+
+    fn wrap_tcp_listener(
+        &self,
+        listener: std::net::TcpListener,
+    ) -> io::Result<Arc<dyn AsyncTcpListener>> {
+        self.inner.wrap_tcp_listener(listener)
+    }
+
+    fn connect_tcp<'a>(
+        &'a self,
+        remote_addr: SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Arc<dyn AsyncTcpStream>>> + Send + 'a>> {
+        self.inner.connect_tcp(remote_addr)
+    }
+
+    fn resolve_host<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'a>> {
+        self.inner.resolve_host(host)
+    }
+
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        self.inner.sleep(duration)
+    }
+
+    fn interval(&self, period: Duration) -> Box<dyn AsyncInterval> {
+        self.inner.interval(period)
+    }
+
+    fn block_on(&self, future: Pin<Box<dyn Future<Output = ()> + '_>>) {
+        self.inner.block_on(future)
+    }
+
+    fn yield_now(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        self.inner.yield_now()
+    }
+
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+}
 
 struct ConnectionEntry {
     peer: Arc<dyn PeerConnection>,
@@ -286,7 +417,9 @@ async fn main() -> Result<()> {
         .unwrap_or(DEFAULT_HTTP_PORT);
     let static_dir = resolve_static_dir()?;
 
-    let runtime = default_runtime().context("WebRTC Tokio runtime is unavailable")?;
+    let runtime = Arc::new(LanflowRuntime {
+        inner: default_runtime().context("WebRTC Tokio runtime is unavailable")?,
+    }) as Arc<dyn Runtime>;
     let discovery = discovery::NetworkDiscovery::start(http_port)?;
     let metrics = Arc::new(metrics::Metrics::new());
     let virtual_display = virtual_display::VirtualDisplayManager::start();
@@ -667,14 +800,16 @@ async fn create_peer(
     let config = RTCConfigurationBuilder::new()
         .with_ice_servers(vec![])
         .build();
-    let local_ip = state.discovery.self_info().ip;
-    // Do not advertise a loopback candidate to a LAN peer. It can never be
-    // reached remotely and causes the ICE agent to waste probes (and emit
-    // noisy 10049/10051 socket errors) before selecting the real LAN path.
+    // Bind to the local address selected by the operating system for this
+    // peer. This keeps LAN, Tailscale, and VPN sessions on the same interface
+    // as the HTTP connection and avoids sending ICE checks from a virtual
+    // adapter that cannot reach the peer.
     let udp_addrs = if peer_ip.is_loopback() {
         vec!["127.0.0.1:0".to_owned()]
     } else {
-        vec![format!("{local_ip}:0")]
+        let local_ip =
+            route_local_ip(peer_ip).unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        vec![SocketAddr::new(local_ip, 0).to_string()]
     };
     let peer_impl = PeerConnectionBuilder::new()
         .with_configuration(config)
@@ -682,8 +817,6 @@ async fn create_peer(
         .with_interceptor_registry(registry)
         .with_handler(handler)
         .with_runtime(Arc::clone(&state.runtime))
-        // Bind the concrete LAN interface so ICE does not probe every adapter.
-        // Keep loopback for local self-tests.
         .with_udp_addrs(udp_addrs)
         .with_dedicated_reactor_thread(true)
         .with_reactor_pool_size(2)

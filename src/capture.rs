@@ -2,7 +2,10 @@ use anyhow::{Result, anyhow};
 use log::{info, warn};
 use rayon::prelude::*;
 use serde::Serialize;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -34,9 +37,9 @@ pub struct RawFrame {
     // Timestamp from the capture thread. The media pump uses this to keep RTP
     // pacing aligned with the monitor instead of the requested ceiling FPS.
     pub captured_at: Instant,
-    // Optional GPU source texture. This is populated only when
-    // LANFLOW_GPU_CAPTURE=1; the normal browser-compatible path keeps the
-    // CPU pixels. Cursor telemetry is sent independently by the peer pump.
+    // Optional GPU source texture. The capture worker prefers this path when
+    // the driver exposes BGRA8; CPU pixels are populated by the fallback
+    // staging path. Cursor telemetry is sent independently by the peer pump.
     pub gpu: Option<GpuFrame>,
 }
 
@@ -92,6 +95,7 @@ pub struct ScreenCapture {
     frames: watch::Receiver<Arc<RawFrame>>,
     output_config: watch::Sender<(usize, usize)>,
     monitor_config: watch::Sender<MonitorSelection>,
+    gpu_capture_disabled: Arc<AtomicBool>,
     state: Mutex<CaptureState>,
 }
 
@@ -112,11 +116,13 @@ impl ScreenCapture {
         let (tx, rx) = watch::channel(blank);
         let (output_config, output_config_rx) = watch::channel((out_w, out_h));
         let (monitor_config, monitor_config_rx) = watch::channel(initial_selection.clone());
+        let gpu_capture_disabled = Arc::new(AtomicBool::new(false));
         let state = CaptureState {
             selection: initial_selection.clone(),
             info: initial_info.clone(),
             preset: preset.to_owned(),
         };
+        let capture_gpu_disabled = Arc::clone(&gpu_capture_disabled);
         thread::Builder::new()
             .name("lanflow-dxgi-capture".to_owned())
             .spawn(move || {
@@ -127,6 +133,7 @@ impl ScreenCapture {
                     out_h,
                     output_config_rx,
                     monitor_config_rx,
+                    capture_gpu_disabled,
                     metrics,
                 )
             })
@@ -139,12 +146,20 @@ impl ScreenCapture {
             frames: rx,
             output_config,
             monitor_config,
+            gpu_capture_disabled,
             state: Mutex::new(state),
         })
     }
 
     pub fn subscribe(&self) -> watch::Receiver<Arc<RawFrame>> {
         self.frames.clone()
+    }
+
+    /// Ask the capture worker to leave the GPU texture path and rebuild a
+    /// system-memory staging path. This is used when the selected encoder or
+    /// D3D11 video processor rejects GPU input on a particular driver.
+    pub fn disable_gpu_capture(&self) {
+        self.gpu_capture_disabled.store(true, Ordering::Release);
     }
 
     pub fn output_size(&self, preset: &str) -> (usize, usize) {
@@ -345,25 +360,31 @@ fn capture_loop(
     mut out_h: usize,
     mut output_config: watch::Receiver<(usize, usize)>,
     mut monitor_config: watch::Receiver<MonitorSelection>,
+    gpu_capture_disabled: Arc<AtomicBool>,
     metrics: Arc<Metrics>,
 ) {
-    let use_gpu_capture = std::env::var("LANFLOW_GPU_CAPTURE").ok().as_deref() == Some("1");
     let mut active_selection = initial_selection.clone();
     let mut pending_selection = initial_selection;
     let mut duplication = None;
     let mut staging = None;
     let mut shared_context = None;
-    if use_gpu_capture {
-        info!(
-            "DXGI GPU texture capture enabled; cursor is kept out of the video surface for the GPU path"
-        );
-    }
+    let mut gpu_capture_active = false;
     let mut packed = Vec::new();
+    let mut converted_bgra = Vec::new();
     let mut resize_plan = None;
-    let mut last_log = std::time::Instant::now();
     let mut sequence = 0u64;
 
     loop {
+        if gpu_capture_active && gpu_capture_disabled.load(Ordering::Acquire) {
+            // A GPU encoder/converter failure can happen after the first
+            // frame. Recreate the duplication session on the CPU path so a
+            // static desktop also produces a fresh fallback frame.
+            let _ = duplication.take();
+            shared_context = None;
+            staging = None;
+            gpu_capture_active = false;
+            continue;
+        }
         if monitor_config.has_changed().unwrap_or(false) {
             pending_selection = monitor_config.borrow_and_update().clone();
         }
@@ -379,9 +400,12 @@ fn capture_loop(
         }
 
         if duplication.is_none() {
+            let use_gpu_capture = !gpu_capture_disabled.load(Ordering::Acquire);
             match open_capture_session(&pending_selection, use_gpu_capture) {
                 Ok((new_duplication, new_staging, new_context)) => {
                     active_selection = pending_selection.clone();
+                    gpu_capture_active =
+                        use_gpu_capture && new_duplication.format() == DxgiDuplicationFormat::Bgra8;
                     duplication = Some(new_duplication);
                     staging = new_staging;
                     shared_context = new_context;
@@ -435,6 +459,7 @@ fn capture_loop(
         };
         let width = frame.width() as usize;
         let height = frame.height() as usize;
+        let frame_format = frame.format();
         let capture_started = std::time::Instant::now();
         let captured_at = Instant::now();
         sequence = sequence.wrapping_add(1);
@@ -447,7 +472,15 @@ fn capture_loop(
                 info!("DXGI capture output switched to {out_w}x{out_h}");
             }
         }
-        if use_gpu_capture {
+        if gpu_capture_active && frame_format != DxgiDuplicationFormat::Bgra8 {
+            // The video processor path intentionally accepts SDR BGRA8 only.
+            // HDR desktops expose FP16 surfaces; keep the existing accurate
+            // CPU tone-map for those frames instead of feeding the wrong
+            // format to the GPU processor.
+            gpu_capture_active = false;
+            shared_context = None;
+        }
+        if gpu_capture_active {
             let Some(context) = shared_context.as_ref() else {
                 continue;
             };
@@ -472,13 +505,41 @@ fn capture_loop(
             metrics.record_capture(capture_started.elapsed());
             continue;
         }
+        let required_format = dxgi_format(frame_format);
+        let staging_needs_rebuild = staging.as_ref().is_none_or(|staging| {
+            let desc = staging.desc();
+            desc.Width != width as u32
+                || desc.Height != height as u32
+                || desc.Format != required_format
+        });
+        if staging_needs_rebuild {
+            let Ok(new_staging) =
+                StagingTexture::new(frame.device(), width as u32, height as u32, required_format)
+            else {
+                continue;
+            };
+            staging = Some(new_staging);
+        }
         let Some(staging_texture) = staging.as_mut() else {
             continue;
         };
         let Ok(buffer) = frame.buffer_with(staging_texture) else {
             continue;
         };
-        let source = buffer.as_nopadding_buffer(&mut packed);
+        let raw_source = buffer.as_nopadding_buffer(&mut packed);
+        let format = buffer.format();
+        let source = match format {
+            DxgiDuplicationFormat::Bgra8 => raw_source,
+            DxgiDuplicationFormat::Rgba8 => {
+                rgba8_to_bgra8(raw_source, &mut converted_bgra, width, height)
+            }
+            // HDR desktops can expose R16G16B16A16_FLOAT. Convert it to
+            // display BGRA8 before the existing resize/encoder path; treating
+            // this 8-byte format as BGRA8 is what caused the purple image.
+            DxgiDuplicationFormat::Rgba16F => {
+                rgba16f_to_bgra8(raw_source, &mut converted_bgra, width, height)
+            }
+        };
         let pixels = if width == out_w && height == out_h {
             source.to_vec()
         } else {
@@ -511,10 +572,6 @@ fn capture_loop(
             return;
         }
         metrics.record_capture(capture_started.elapsed());
-        if last_log.elapsed() > Duration::from_secs(10) {
-            info!("DXGI capture is active at {}x{}", out_w, out_h);
-            last_log = std::time::Instant::now();
-        }
     }
 }
 
@@ -543,7 +600,10 @@ fn open_capture_session(
     // `DxgiDuplicationFrame::buffer()` creates a new staging texture on every
     // frame. Reuse one texture for the lifetime of the duplication session;
     // this removes a high-frequency D3D11 allocation from the capture path.
-    let staging = if use_gpu_capture {
+    // The GPU processor currently accepts BGRA8. HDR/FP16 duplication frames
+    // start directly on the compatible CPU staging path.
+    let gpu_compatible = use_gpu_capture && duplication.format() == DxgiDuplicationFormat::Bgra8;
+    let staging = if gpu_compatible {
         None
     } else {
         Some(
@@ -551,7 +611,7 @@ fn open_capture_session(
                 .map_err(|error| anyhow!("create DXGI staging texture: {error}"))?,
         )
     };
-    let shared_context = gpu_context(Some(&duplication), use_gpu_capture);
+    let shared_context = gpu_context(Some(&duplication), gpu_compatible);
     Ok((duplication, staging, shared_context))
 }
 
@@ -571,17 +631,114 @@ fn gpu_context(
 fn create_staging(
     duplication: &DxgiDuplicationApi,
 ) -> Result<StagingTexture, windows_capture::d3d11::Error> {
-    let format = match duplication.format() {
-        DxgiDuplicationFormat::Bgra8 => DXGI_FORMAT_B8G8R8A8_UNORM,
-        DxgiDuplicationFormat::Rgba8 => DXGI_FORMAT_R8G8B8A8_UNORM,
-        DxgiDuplicationFormat::Rgba16F => DXGI_FORMAT_R16G16B16A16_FLOAT,
-    };
+    create_staging_for_format(duplication, duplication.format())
+}
+
+fn create_staging_for_format(
+    duplication: &DxgiDuplicationApi,
+    format: DxgiDuplicationFormat,
+) -> Result<StagingTexture, windows_capture::d3d11::Error> {
     StagingTexture::new(
         duplication.device(),
         duplication.width(),
         duplication.height(),
-        format,
+        dxgi_format(format),
     )
+}
+
+fn dxgi_format(
+    format: DxgiDuplicationFormat,
+) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
+    match format {
+        DxgiDuplicationFormat::Bgra8 => DXGI_FORMAT_B8G8R8A8_UNORM,
+        DxgiDuplicationFormat::Rgba8 => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DxgiDuplicationFormat::Rgba16F => DXGI_FORMAT_R16G16B16A16_FLOAT,
+    }
+}
+
+fn rgba8_to_bgra8<'a>(
+    source: &[u8],
+    output: &'a mut Vec<u8>,
+    width: usize,
+    height: usize,
+) -> &'a [u8] {
+    let pixels = width.saturating_mul(height);
+    output.resize(pixels.saturating_mul(4), 0);
+    for (src, dst) in source.chunks_exact(4).zip(output.chunks_exact_mut(4)) {
+        dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
+    }
+    output
+}
+
+fn rgba16f_to_bgra8<'a>(
+    source: &[u8],
+    output: &'a mut Vec<u8>,
+    width: usize,
+    height: usize,
+) -> &'a [u8] {
+    let pixels = width.saturating_mul(height);
+    output.resize(pixels.saturating_mul(4), 0);
+    let lut = rgba16f_to_srgb_lut();
+    source
+        .par_chunks_exact(8)
+        .zip(output.par_chunks_exact_mut(4))
+        .for_each(|(src, dst)| {
+            let r = lut[u16::from_le_bytes([src[0], src[1]]) as usize];
+            let g = lut[u16::from_le_bytes([src[2], src[3]]) as usize];
+            let b = lut[u16::from_le_bytes([src[4], src[5]]) as usize];
+            dst.copy_from_slice(&[b, g, r, 255]);
+        });
+    output
+}
+
+static RGBA16F_TO_SRGB: OnceLock<Box<[u8; 65_536]>> = OnceLock::new();
+
+fn rgba16f_to_srgb_lut() -> &'static [u8; 65_536] {
+    RGBA16F_TO_SRGB.get_or_init(|| {
+        Box::new(std::array::from_fn(|bits| {
+            linear_to_srgb(half_to_f32(bits as u16))
+        }))
+    })
+}
+
+#[inline]
+fn half_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exponent = (bits >> 10) & 0x1f;
+    let fraction = (bits & 0x03ff) as u32;
+    let value = match exponent {
+        0 if fraction == 0 => sign,
+        0 => {
+            // Preserve half-float subnormals instead of turning dark HDR
+            // pixels into arbitrary channel values.
+            let mut mantissa = fraction;
+            let mut exp = -14i32;
+            while mantissa & 0x400 == 0 {
+                mantissa <<= 1;
+                exp -= 1;
+            }
+            let mantissa = mantissa & 0x3ff;
+            sign | (((exp + 127) as u32) << 23) | (mantissa << 13)
+        }
+        0x1f => sign | 0x7f80_0000 | (fraction << 13),
+        _ => sign | (((exponent as u32 + 112) << 23) | (fraction << 13)),
+    };
+    f32::from_bits(value)
+}
+
+#[inline]
+fn linear_to_srgb(value: f32) -> u8 {
+    let value = if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let encoded = if value <= 0.0031308 {
+        value * 12.92
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    };
+    (encoded * 255.0 + 0.5).clamp(0.0, 255.0) as u8
 }
 
 pub(crate) struct ResizePlan {
@@ -665,7 +822,7 @@ pub fn cursor_position(bounds: MonitorBounds) -> CursorPosition {
 
 #[cfg(test)]
 mod tests {
-    use super::{ResizePlan, output_size};
+    use super::{ResizePlan, half_to_f32, output_size, rgba16f_to_bgra8};
 
     #[test]
     fn presets_cap_vertical_resolution_without_distorting_aspect_ratio() {
@@ -684,5 +841,22 @@ mod tests {
         assert_eq!(actual.len(), 2 * 2 * 4);
         assert_eq!(&actual[0..4], &source[0..4]);
         assert_eq!(&actual[4..8], &source[8..12]);
+    }
+
+    #[test]
+    fn rgba16f_is_converted_to_display_bgra8() {
+        let half = |bits: u16| bits.to_le_bytes();
+        let mut source = Vec::new();
+        source.extend_from_slice(&half(0x3c00)); // R = 1.0
+        source.extend_from_slice(&half(0x3800)); // G = 0.5
+        source.extend_from_slice(&half(0x3400)); // B = 0.25
+        source.extend_from_slice(&half(0x3c00)); // A = 1.0
+        let mut output = Vec::new();
+        assert_eq!(
+            rgba16f_to_bgra8(&source, &mut output, 1, 1),
+            &[137, 188, 255, 255]
+        );
+        assert_eq!(half_to_f32(0x3c00), 1.0);
+        assert_eq!(half_to_f32(0x3800), 0.5);
     }
 }

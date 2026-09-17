@@ -1,5 +1,5 @@
 use anyhow::Result;
-use log::{debug, info, warn};
+use log::{info, warn};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -156,7 +156,7 @@ impl NetworkDiscovery {
                             }
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {}
-                        Err(error) => debug!("discovery receive error: {error}"),
+                        Err(_) => {}
                     }
                 }
             })

@@ -428,7 +428,6 @@ impl AsyncMft {
                     break;
                 }
             };
-            log::debug!("Media Foundation encoder event: {event_type}");
             if event_type == METransformNeedInput.0 as u32 {
                 if let Ok(mut events) = self.events.lock() {
                     events.need_input = true;

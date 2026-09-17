@@ -100,7 +100,10 @@ let cursorChannel = null;
 let lastCursorSequence = -1;
 let lastStatsTime = 0;
 let lastFramesReceived = 0;
+let receivedFps = null;
+let backendFps = null;
 let displayedFps = null;
+let lastDisplayedFrameAt = 0;
 let frameWindowStart = 0;
 let frameWindowCount = 0;
 let firstFrameSeen = false;
@@ -111,6 +114,7 @@ let pendingReconnect = null;
 let connectionGeneration = 0;
 let activeSignalingAbort = null;
 let statsTimer = null;
+let statsUpdateInProgress = false;
 let closing = false;
 let initInProgress = false;
 
@@ -373,6 +377,7 @@ function startDisplayedFrameStats() {
     if (!firstFrameSeen && pc && pc.connectionState === 'connected') {
       showConnected(pc);
     }
+    lastDisplayedFrameAt = now;
     if (frameWindowStart === 0) frameWindowStart = now;
     frameWindowCount += 1;
     const elapsed = now - frameWindowStart;
@@ -541,7 +546,10 @@ async function initWebRTC() {
     lastCursorSequence = -1;
     frameWindowStart = 0;
     frameWindowCount = 0;
+    receivedFps = null;
+    backendFps = null;
     displayedFps = null;
+    lastDisplayedFrameAt = 0;
 
     connection.oniceconnectionstatechange = () => {
       const state = connection.iceConnectionState;
@@ -1042,44 +1050,72 @@ function disconnect() {
 }
 
 async function updateStats() {
-  if (!pc) return;
+  if (!pc || statsUpdateInProgress) return;
+  statsUpdateInProgress = true;
   try {
     const stats = await pc.getStats();
     let rtt = null;
-    let fps = null;
+    let inboundVideo = null;
 
     stats.forEach(report => {
-      if (report.type === 'candidate-pair' && report.state === 'succeeded') {
-        if (report.currentRoundTripTime !== undefined) {
-          rtt = Math.round(report.currentRoundTripTime * 1000);
-        }
+      if (report.type === 'candidate-pair' && report.state === 'succeeded'
+        && report.currentRoundTripTime !== undefined) {
+        rtt = Math.round(report.currentRoundTripTime * 1000);
       }
-      if (report.type === 'inbound-rtp' && report.kind === 'video') {
-        if (report.framesPerSecond !== undefined) {
-          fps = Math.round(report.framesPerSecond);
-        } else if (report.framesReceived !== undefined) {
-          const now = performance.now();
-          if (lastStatsTime > 0) {
-            const dt = (now - lastStatsTime) / 1000;
-            const df = report.framesReceived - lastFramesReceived;
-            fps = Math.round(df / dt);
-          }
-          lastFramesReceived = report.framesReceived;
-          lastStatsTime = now;
-        }
+      if (!inboundVideo && report.type === 'inbound-rtp'
+        && (report.kind === 'video' || report.mediaType === 'video')) {
+        inboundVideo = report;
       }
     });
+
+    if (inboundVideo) {
+      const now = performance.now();
+      if (inboundVideo.framesReceived !== undefined) {
+        if (lastStatsTime > 0) {
+          const dt = (now - lastStatsTime) / 1000;
+          const df = Math.max(0, inboundVideo.framesReceived - lastFramesReceived);
+          if (dt > 0) receivedFps = Math.round(df / dt);
+        }
+        lastFramesReceived = inboundVideo.framesReceived;
+        lastStatsTime = now;
+      } else if (inboundVideo.framesPerSecond !== undefined) {
+        receivedFps = Math.round(inboundVideo.framesPerSecond);
+      }
+    }
+
+    try {
+      const response = await fetch(targetUrl('/api/metrics'), { cache: 'no-store' });
+      if (response.ok) {
+        const metrics = await response.json();
+        const value = metrics?.video_send?.recent_fps;
+        backendFps = Number.isFinite(value) ? Math.round(value) : null;
+      }
+    } catch (_) {
+      // The media connection should continue if the diagnostic endpoint is
+      // temporarily unavailable.
+    }
 
     if (rtt !== null) {
       document.getElementById('stat-rtt').textContent = `${rtt} ms`;
     }
-    if (fps !== null || displayedFps !== null) {
-      const actualFps = displayedFps ?? fps;
-      document.getElementById('stat-fps').textContent = `${actualFps} FPS`;
-    }
+    updateFpsDisplay();
   } catch (e) {
     console.error("Stats error:", e);
+  } finally {
+    statsUpdateInProgress = false;
   }
+}
+
+function updateFpsDisplay() {
+  const now = performance.now();
+  const rendered = displayedFps !== null
+    && lastDisplayedFrameAt > 0
+    && now - lastDisplayedFrameAt > 1500
+    ? 0
+    : displayedFps;
+  const format = (value) => Number.isFinite(value) ? Math.max(0, Math.round(value)) : '--';
+  document.getElementById('stat-fps').textContent =
+    `${format(backendFps)}/${format(receivedFps)}/${format(rendered)} FPS`;
 }
 
 window.addEventListener('DOMContentLoaded', () => {

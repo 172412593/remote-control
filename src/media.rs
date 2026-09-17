@@ -23,6 +23,7 @@ use tokio::sync::watch;
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::rtp_transceiver::RtpSender;
+use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 
 use crate::audio::{AudioHub, CHANNELS};
 use crate::capture::{ResizePlan, ScreenCapture};
@@ -78,6 +79,34 @@ impl Drop for VideoPumpGuard {
     fn drop(&mut self) {
         self.0.running.store(false, Ordering::Release);
         self.0.stopped.notify_waiters();
+    }
+}
+
+// Tokio's Windows timer can otherwise coalesce the 8.33 ms cadence used by a
+// 120 FPS stream into roughly 10 ms ticks. That makes a requested 120 FPS
+// stream plateau around 100 FPS even when capture and encoding have enough
+// headroom. Keep the 1 ms multimedia timer period scoped to the high-rate
+// video pump so normal connections do not change the system timer globally.
+struct HighResolutionTimerPeriod;
+
+impl HighResolutionTimerPeriod {
+    fn new() -> Option<Self> {
+        let status = unsafe { timeBeginPeriod(1) };
+        if status == 0 {
+            Some(Self)
+        } else {
+            warn!("Unable to raise Windows multimedia timer resolution: status={status}");
+            None
+        }
+    }
+}
+
+impl Drop for HighResolutionTimerPeriod {
+    fn drop(&mut self) {
+        let status = unsafe { timeEndPeriod(1) };
+        if status != 0 {
+            warn!("Unable to restore Windows multimedia timer resolution: status={status}");
+        }
     }
 }
 
@@ -492,6 +521,16 @@ pub fn spawn_video_pump(
         let mut last_encoded: Option<bytes::Bytes> = None;
         let mut last_sample_sent_at: Option<Instant> = None;
         let mut was_ready = false;
+        let output_at_higher_rate = fps > capture.refresh_rate();
+        let _timer_period = if output_at_higher_rate {
+            HighResolutionTimerPeriod::new()
+        } else {
+            None
+        };
+        let mut output_tick = tokio::time::interval(Duration::from_secs_f64(
+            1.0 / fps.max(1) as f64,
+        ));
+        output_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             if connection_stop.load(Ordering::Acquire) {
                 return;
@@ -532,6 +571,17 @@ pub fn spawn_video_pump(
                 } else {
                     current
                 }
+            } else if output_at_higher_rate {
+                // DXGI only publishes when the source display changes. For a
+                // 120 FPS 1080p stream from a 60 Hz desktop, use the newest
+                // captured frame on the output cadence instead of silently
+                // falling back to 60 FPS.
+                output_tick.tick().await;
+                let current = frames.borrow().clone();
+                if current.sequence == 0 {
+                    continue;
+                }
+                current
             } else {
                 match wait_for_frame_or_stop(&mut frames, &connection_stop).await {
                     FrameWaitResult::Frame(frame) => frame,
@@ -685,14 +735,23 @@ pub fn spawn_video_pump(
             }
             metrics.record_video_frame_age(frame.captured_at.elapsed());
             let target_duration = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
-            let capture_duration = last_capture_at
-                .and_then(|last| frame.captured_at.checked_duration_since(last))
-                .filter(|duration| *duration >= Duration::from_millis(2) && *duration <= Duration::from_millis(100))
-                .unwrap_or(target_duration);
+            let capture_duration = if output_at_higher_rate {
+                // The output ticker owns the RTP clock while a 120 FPS stream
+                // reuses frames captured from a 60 Hz desktop.
+                target_duration
+            } else {
+                last_capture_at
+                    .and_then(|last| frame.captured_at.checked_duration_since(last))
+                    .filter(|duration| {
+                        *duration >= Duration::from_millis(2)
+                            && *duration <= Duration::from_millis(100)
+                    })
+                    .unwrap_or(target_duration)
+            };
             last_capture_at = Some(frame.captured_at);
-            // FPS is a ceiling. A 60 Hz monitor cannot produce 120 distinct
-            // frames; keep RTP timestamps synchronized with the actual capture
-            // cadence so the browser does not run the source at the wrong clock.
+            // At or below the source refresh rate, keep RTP timestamps aligned
+            // with capture. Above it, the output ticker selected the fixed
+            // duration above.
             let data = bytes::Bytes::from(data);
             last_encoded = Some(data.clone());
             let sample = Sample { data, duration: capture_duration, ..Default::default() };

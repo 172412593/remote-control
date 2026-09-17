@@ -52,6 +52,7 @@ const DEFAULT_HTTP_PORT: u16 = 8888;
 const DEFAULT_BITRATE: u32 = 20_000_000;
 const MIN_BITRATE: u32 = 2_000_000;
 const MAX_BITRATE: u32 = 100_000_000;
+const TAILSCALE_MAX_BITRATE: u32 = 20_000_000;
 const MAX_SESSION_ID_LEN: usize = 128;
 
 fn route_local_ip(peer_ip: IpAddr) -> Option<IpAddr> {
@@ -675,22 +676,39 @@ async fn api_offer(
         30 | 45..=240 => request.fps.unwrap_or(60),
         _ => 60,
     };
-    let fps = requested_fps.min(state.capture.refresh_rate());
     let preset = match request.preset.as_deref() {
         Some("720p") => "720p",
         Some("1440p") => "1440p",
         Some("native") => "native",
         _ => "1080p",
     };
-    let bitrate = request
+    // Native mode follows the source display refresh rate. Lower-resolution
+    // streams may use a higher output cadence by reusing the latest captured
+    // frame when the source display itself is 60 Hz.
+    let fps = if preset == "native" {
+        requested_fps.min(state.capture.refresh_rate())
+    } else {
+        requested_fps
+    };
+    let requested_bitrate = request
         .bitrate
         .unwrap_or(DEFAULT_BITRATE)
         .clamp(MIN_BITRATE, MAX_BITRATE);
+    // A Tailscale path may be direct, but its effective MTU and available
+    // bandwidth are still often lower than a wired LAN. Keep the default
+    // interactive stream below the point where one repaint can starve ICE and
+    // cursor traffic; the response reports the effective value to the viewer.
+    let bitrate = if is_tailscale_ip(peer_addr.ip()) {
+        requested_bitrate.min(TAILSCALE_MAX_BITRATE)
+    } else {
+        requested_bitrate
+    };
     let enable_audio = request.audio.unwrap_or(true);
     let read_only = request.read_only;
     info!(
-        "Offer: session={session_id}, {preset} @ {requested_fps} FPS requested, {fps} FPS effective, {} Mbps, audio={enable_audio}, read_only={read_only}",
+        "Offer: session={session_id}, {preset} @ {requested_fps} FPS requested, {fps} FPS effective, {} Mbps (requested {} Mbps), audio={enable_audio}, read_only={read_only}",
         bitrate / 1_000_000,
+        requested_bitrate / 1_000_000,
     );
     // The capture worker is shared, but normally one active controller owns
     // the session. Match its output to the negotiated preset before the next

@@ -9,11 +9,13 @@ use log::{info, warn};
 use rayon::prelude::*;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncCommonLowLatency, IMFActivate, IMFMediaEventGenerator, IMFTransform,
-    METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_NOTACCEPTING,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
-    MF_LOW_LATENCY, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_COMPRESSED,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_LEVEL,
+    CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMaxBitRate,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode, ICodecAPI, IMFActivate,
+    IMFMediaEventGenerator, IMFTransform, METransformHaveOutput, METransformNeedInput,
+    MF_E_NO_EVENTS_AVAILABLE, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY,
+    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_COMPRESSED, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_LEVEL,
     MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_VIDEO_PROFILE,
     MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_LITE,
@@ -23,13 +25,87 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, eAVEncH264VLevel4_2, eAVEncH264VLevel5_2,
-    eAVEncH264VProfile_Base,
+    MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR, eAVEncH264VLevel4_2,
+    eAVEncH264VLevel5_2, eAVEncH264VProfile_Base,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_UI4};
 use windows::core::{Interface, PWSTR};
 
 static MF_STARTED: OnceLock<bool> = OnceLock::new();
+
+fn variant_u32(value: u32) -> VARIANT {
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_UI4,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: VARIANT_0_0_0 { ulVal: value },
+            }),
+        },
+    }
+}
+
+fn set_codec_api_value(
+    codec_api: &ICodecAPI,
+    key: &windows::core::GUID,
+    value: &VARIANT,
+    name: &str,
+) {
+    if let Err(error) = unsafe { codec_api.SetValue(key, value) } {
+        // Hardware encoders expose different subsets of CodecAPI. Keep the
+        // encoder usable when a driver does not implement an optional knob,
+        // but make a missing rate limit visible in the host log.
+        warn!("Media Foundation encoder rejected {name}: {error}");
+    }
+}
+
+fn configure_rate_control(transform: &IMFTransform, bitrate: u32, fps: u32) {
+    let Ok(codec_api) = transform.cast::<ICodecAPI>() else {
+        warn!(
+            "Media Foundation H.264 encoder does not expose ICodecAPI; peak bitrate cannot be enforced"
+        );
+        return;
+    };
+
+    // MF_MT_AVG_BITRATE describes the desired average. The CodecAPI values
+    // below are the missing peak-control part: use CBR, set the same mean and
+    // maximum rate, and keep the VBV buffer short for an interactive desktop.
+    let cbr = variant_u32(eAVEncCommonRateControlMode_CBR.0 as u32);
+    set_codec_api_value(
+        &codec_api,
+        &CODECAPI_AVEncCommonRateControlMode,
+        &cbr,
+        "CBR rate-control mode",
+    );
+    let mean_bitrate = variant_u32(bitrate);
+    set_codec_api_value(
+        &codec_api,
+        &CODECAPI_AVEncCommonMeanBitRate,
+        &mean_bitrate,
+        "mean bitrate",
+    );
+    let max_bitrate = variant_u32(bitrate);
+    set_codec_api_value(
+        &codec_api,
+        &CODECAPI_AVEncCommonMaxBitRate,
+        &max_bitrate,
+        "maximum bitrate",
+    );
+    let buffer_bits = bitrate
+        .saturating_mul(4)
+        .checked_div(fps.max(1))
+        .unwrap_or(bitrate);
+    let buffer_size = variant_u32(buffer_bits.max(bitrate / 10));
+    set_codec_api_value(
+        &codec_api,
+        &CODECAPI_AVEncCommonBufferSize,
+        &buffer_size,
+        "VBV buffer size",
+    );
+}
 
 fn ensure_media_foundation() -> bool {
     *MF_STARTED.get_or_init(|| unsafe {
@@ -53,6 +129,8 @@ struct AsyncMft {
     transform: Mutex<IMFTransform>,
     output_provides_samples: bool,
     output_size: u32,
+    bitrate: u32,
+    fps: u32,
     events: Mutex<MftEvents>,
 }
 
@@ -186,6 +264,7 @@ impl MfEncoder {
                 );
                 continue;
             }
+            configure_rate_control(&transform, bitrate, fps);
             let Ok(output_info) = (unsafe { transform.GetOutputStreamInfo(0) }) else {
                 warn!(
                     "Media Foundation output stream info unavailable for {}",
@@ -224,6 +303,8 @@ impl MfEncoder {
             transform: Mutex::new(transform),
             output_provides_samples,
             output_size,
+            bitrate,
+            fps,
             events: Mutex::new(MftEvents {
                 need_input: false,
                 outputs: VecDeque::new(),
@@ -551,6 +632,7 @@ fn renegotiate_output(shared: &AsyncMft) -> windows::core::Result<()> {
     unsafe {
         transform.SetOutputType(0, &output_type, 0)?;
     }
+    configure_rate_control(&transform, shared.bitrate, shared.fps);
     info!("Media Foundation H.264 output type renegotiated after stream change");
     Ok(())
 }

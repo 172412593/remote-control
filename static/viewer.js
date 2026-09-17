@@ -61,12 +61,10 @@ window.addEventListener('pagehide', (event) => {
 });
 
 function monitorApiUrls() {
-  const urls = [];
-  if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
-    urls.push(`${window.location.origin}/api/monitors`);
-  }
-  urls.push(targetUrl('/api/monitors'));
-  return [...new Set(urls)];
+  // The viewer can be opened from a dashboard on another host. Always read
+  // the monitor list from the explicit target instead of accepting a healthy
+  // but unrelated dashboard response as the first result.
+  return [targetUrl('/api/monitors')];
 }
 
 document.getElementById('stat-target').textContent = `${targetHost}:${targetPort} (${requestedPreset})${readOnly ? ' | 只读' : ''}`;
@@ -80,6 +78,7 @@ const toolbarReveal = document.getElementById('toolbar-reveal');
 const toolbarCollapse = document.getElementById('toolbar-collapse-btn');
 const monitorSelect = document.getElementById('monitor-select');
 let remoteStream = null;
+let selectedMonitorId = '';
 
 if (readOnly) {
   document.body.classList.add('readonly-mode');
@@ -108,6 +107,9 @@ let firstFrameSeen = false;
 let firstFrameTimer = null;
 let disconnectedRecoveryTimer = null;
 let reconnectTimer = null;
+let pendingReconnect = null;
+let connectionGeneration = 0;
+let activeSignalingAbort = null;
 let statsTimer = null;
 let closing = false;
 let initInProgress = false;
@@ -309,6 +311,7 @@ async function loadMonitors() {
       `<option value="${escapeHtml(monitor.id)}">${escapeHtml(monitorLabel(monitor))}</option>`
     ).join('');
     if (data.selected?.id) monitorSelect.value = data.selected.id;
+    selectedMonitorId = monitorSelect.value;
     monitorSelect.disabled = monitors.length <= 1;
   } catch (error) {
     console.warn('Failed to load display monitors:', error);
@@ -321,14 +324,18 @@ async function loadMonitors() {
 
 async function switchMonitor(id) {
   if (!id || !monitorSelect || monitorSelect.disabled) return;
-  const previous = monitorSelect.value;
+  // The browser updates <select>.value before dispatching `change`, so this
+  // value is already the newly selected monitor. Keep the last host-confirmed
+  // value for a correct rollback when the POST fails.
+  const previous = selectedMonitorId || monitorSelect.value;
+  if (id === previous) return;
   monitorSelect.disabled = true;
   showLoading('正在切换显示器...', '正在重建桌面捕获与视频通道，请稍候...');
   try {
     const response = await fetch(targetUrl('/api/monitor'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id }),
+      body: JSON.stringify({ id, session_id: sessionId }),
     });
     if (!response.ok) {
       const detail = await response.text();
@@ -338,7 +345,6 @@ async function switchMonitor(id) {
     // can change the encoded frame dimensions. Rebuild the same page in place
     // instead of reloading the document; this preserves read-only state,
     // toolbar state, audio state and the viewer's reconnect lifecycle.
-    closePeerConnection();
     firstFrameSeen = false;
     await loadMonitors();
     monitorSelect.disabled = false;
@@ -347,6 +353,7 @@ async function switchMonitor(id) {
   } catch (error) {
     console.error('Display switch failed:', error);
     monitorSelect.value = previous;
+    selectedMonitorId = previous;
     monitorSelect.disabled = false;
     showLoading('显示器切换失败', error.message || '请稍后重试');
   }
@@ -436,6 +443,14 @@ function clearMediaStream(stream = remoteStream) {
 }
 
 function closePeerConnection() {
+  // Invalidate every in-flight createOffer/fetch/setRemoteDescription chain.
+  // A late response from an old connection must not race a display switch and
+  // consume the only reconnect attempt.
+  connectionGeneration += 1;
+  if (activeSignalingAbort) {
+    activeSignalingAbort.abort();
+    activeSignalingAbort = null;
+  }
   const previousPc = pc;
   pc = null;
   clearDisconnectedRecovery();
@@ -455,7 +470,13 @@ function closePeerConnection() {
 }
 
 function restartWebRTC(text, subtext) {
-  if (closing || reconnectTimer !== null) return;
+  if (closing) return;
+  // A display switch is an explicit restart. It must supersede a backoff timer
+  // left by an earlier transient disconnect instead of silently returning.
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   if (firstFrameTimer !== null) {
     clearTimeout(firstFrameTimer);
     firstFrameTimer = null;
@@ -463,10 +484,8 @@ function restartWebRTC(text, subtext) {
   closePeerConnection();
   firstFrameSeen = false;
   showLoading(text, subtext);
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    initWebRTC();
-  }, 300);
+  pendingReconnect = { text, subtext, delay: 300 };
+  if (!initInProgress) startPendingReconnect();
 }
 
 function scheduleReconnect(text, subtext) {
@@ -478,16 +497,37 @@ function scheduleReconnect(text, subtext) {
   closePeerConnection();
   firstFrameSeen = false;
   showLoading(text, subtext);
+  pendingReconnect = { text, subtext, delay: 1500 };
+  if (!initInProgress) startPendingReconnect();
+}
+
+function startPendingReconnect() {
+  if (closing || reconnectTimer !== null || initInProgress || !pendingReconnect) return;
+  const pending = pendingReconnect;
+  pendingReconnect = null;
+  showLoading(pending.text, pending.subtext);
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
+    if (closing) return;
+    if (initInProgress) {
+      // An older signaling request lasted longer than the backoff. Let its
+      // finally block start this reconnect after it has fully unwound.
+      pendingReconnect = pending;
+      return;
+    }
     initWebRTC();
-  }, 1500);
+  }, pending.delay);
 }
 
 async function initWebRTC() {
   if (closing || initInProgress) return;
   initInProgress = true;
+  pendingReconnect = null;
+  const generation = connectionGeneration;
   let connection = null;
+  let attemptAbortController = null;
+  const isCurrentAttempt = () =>
+    !closing && generation === connectionGeneration && connection === pc;
   try {
     firstFrameSeen = false;
     lastStatsTime = 0;
@@ -627,15 +667,21 @@ async function initWebRTC() {
 
     // 4. 创建 Offer 并收集局域网候选
     const offer = await connection.createOffer();
+    if (!isCurrentAttempt()) return;
     await connection.setLocalDescription(offer);
+    if (!isCurrentAttempt()) return;
 
     await waitIceGatheringComplete(connection);
+    if (!isCurrentAttempt()) return;
 
     // 6. 发送 SDP Offer
     const signalingUrl = targetUrl('/offer');
+    attemptAbortController = new AbortController();
+    activeSignalingAbort = attemptAbortController;
     const res = await fetch(signalingUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: attemptAbortController.signal,
       body: JSON.stringify({
         sdp: connection.localDescription.sdp,
         type: connection.localDescription.type,
@@ -648,27 +694,38 @@ async function initWebRTC() {
       })
     });
 
+    if (!isCurrentAttempt()) return;
+
     if (!res.ok) {
       throw new Error(`Signaling failed: ${res.status} ${res.statusText}`);
     }
 
     const answer = await res.json();
+    if (!isCurrentAttempt()) return;
     if (answer.effective_fps && answer.width && answer.height) {
       document.getElementById('loading-subtext').textContent =
         `目标主机: ${targetHost}:${targetPort} | ${answer.width}×${answer.height} | 实际 ${answer.effective_fps}FPS | ${Math.round((answer.bitrate || requestedBitrate) / 1000000)}Mbps`;
     }
     await connection.setRemoteDescription(new RTCSessionDescription(answer));
+    if (!isCurrentAttempt()) return;
     console.log("SDP negotiation completed; waiting for ICE/media connection");
 
     if (statsTimer === null) statsTimer = setInterval(updateStats, 1000);
 
   } catch (err) {
     console.error("WebRTC Init Error:", err);
-    if (!closing && (connection === null || connection === pc)) {
+    if (!closing && generation === connectionGeneration && (connection === null || connection === pc)) {
       scheduleReconnect(`连接失败: ${err.message}`, "正在自动重试；请检查被控电脑是否已启动 LanFlow，或检查防火墙设置。");
     }
   } finally {
+    if (activeSignalingAbort === attemptAbortController) {
+      activeSignalingAbort = null;
+    }
     initInProgress = false;
+    // A display switch or connection-state callback can invalidate this
+    // attempt while its signaling fetch is still in flight. Never leave the
+    // page stuck behind that stale promise.
+    if (!closing) startPendingReconnect();
   }
 }
 

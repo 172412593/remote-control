@@ -33,8 +33,8 @@ const JS_CODE_TO_VK: &[(&str, u16)] = &[
     ("ShiftRight", 0xA1),
     ("ControlLeft", 0xA2),
     ("ControlRight", 0xA3),
-    ("AltLeft", 0x12),
-    ("AltRight", 0x12),
+    ("AltLeft", 0xA4),
+    ("AltRight", 0xA5),
     ("MetaLeft", 0x5B),
     ("MetaRight", 0x5C),
     ("CapsLock", 0x14),
@@ -51,11 +51,19 @@ const JS_CODE_TO_VK: &[(&str, u16)] = &[
     ("Backslash", 0xDC),
     ("BracketRight", 0xDD),
     ("Quote", 0xDE),
+    ("NumpadEnter", 0x0D),
 ];
 
 const EXTENDED_KEYS: &[u16] = &[
-    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0xA3, 0x6F,
+    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0xA3, 0xA5, 0x6F,
 ];
+
+fn is_extended_key(code: &str, vk: u16) -> bool {
+    // Enter and NumpadEnter share a virtual-key value, but the keypad key is
+    // distinguished by the E0/extended flag. The same distinction matters for
+    // right Alt (AltGr) on many international layouts.
+    code == "NumpadEnter" || EXTENDED_KEYS.contains(&vk)
+}
 
 #[derive(Debug)]
 pub struct InputController {
@@ -263,7 +271,7 @@ impl InputController {
         });
         let Some(vk) = vk else { return };
         let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
-        if EXTENDED_KEYS.contains(&vk) {
+        if is_extended_key(code, vk) {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
         let input = INPUT {
@@ -299,6 +307,21 @@ impl InputController {
         for code in codes.iter().rev() {
             self.key_event(&serde_json::json!({"code": code}), false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn right_alt_and_numpad_enter_keep_their_extended_identity() {
+        let controller = InputController::new();
+        assert_eq!(controller.codes.get("AltLeft"), Some(&0xA4));
+        assert_eq!(controller.codes.get("AltRight"), Some(&0xA5));
+        assert!(is_extended_key("AltRight", 0xA5));
+        assert!(!is_extended_key("Enter", 0x0D));
+        assert!(is_extended_key("NumpadEnter", 0x0D));
     }
 }
 

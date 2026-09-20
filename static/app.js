@@ -1,5 +1,7 @@
 // LanFlow 主面板控制脚本
 let selfInfo = { hostname: "...", ip: "127.0.0.1", port: 8888 };
+let peersRequestInProgress = false;
+let peersRefreshTimer = null;
 
 async function fetchSelfInfo() {
   try {
@@ -17,13 +19,20 @@ async function fetchSelfInfo() {
 }
 
 async function fetchPeers() {
+  if (peersRequestInProgress) return;
+  peersRequestInProgress = true;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
   try {
-    const res = await fetch('/api/peers');
+    const res = await fetch('/api/peers', { signal: controller.signal });
     if (!res.ok) return;
     const data = await res.json();
     renderPeers(data.peers || []);
   } catch (err) {
-    console.error("Failed to fetch peers", err);
+    if (err?.name !== 'AbortError') console.error("Failed to fetch peers", err);
+  } finally {
+    clearTimeout(timeout);
+    peersRequestInProgress = false;
   }
 }
 
@@ -42,38 +51,48 @@ function renderPeers(peers) {
     return;
   }
 
-  let html = '';
+  const cards = document.createDocumentFragment();
   peers.forEach(peer => {
     const isSelf = peer.is_self === true;
-    html += `
-      <div class="device-card">
+    const card = document.createElement('div');
+    card.className = 'device-card';
+    card.innerHTML = `
         <div>
           <div class="device-header">
             <div class="device-icon">💻</div>
             <div class="device-meta">
-              <h3>${escapeHtml(peer.hostname)}</h3>
-              <div class="device-ip">${peer.ip}:${peer.port}</div>
+              <h3></h3>
+              <div class="device-ip"></div>
             </div>
           </div>
           <div class="device-features">
             <span class="feature-tag">${isSelf ? '🖥️ 本机主机' : '🟢 在线'}</span>
-            <span class="feature-tag">${peer.os || 'Windows'}</span>
+            <span class="feature-tag device-os"></span>
             <span class="feature-tag">⚡ 60FPS 极速</span>
             <span class="feature-tag">🔊 声音同步</span>
           </div>
         </div>
         <div class="device-actions">
-          <button class="btn btn-primary" onclick="launchViewer('${peer.ip}', ${peer.port}, false)">
+          <button class="btn btn-primary device-control">
             ${isSelf ? '⚡ 打开本机控制' : '⚡ 一键远程控制'}
           </button>
-          <button class="btn btn-secondary" onclick="launchViewer('${peer.ip}', ${peer.port}, true)">
+          <button class="btn btn-secondary device-view">
             👁️ 只读观看
           </button>
         </div>
-      </div>
     `;
+    card.querySelector('h3').textContent = peer.hostname || 'Unknown';
+    card.querySelector('.device-ip').textContent = `${peer.ip}:${peer.port}`;
+    card.querySelector('.device-os').textContent = peer.os || 'Windows';
+    card.querySelector('.device-control').addEventListener('click', () => {
+      launchViewer(String(peer.ip), Number(peer.port), false);
+    });
+    card.querySelector('.device-view').addEventListener('click', () => {
+      launchViewer(String(peer.ip), Number(peer.port), true);
+    });
+    cards.append(card);
   });
-  container.innerHTML = html;
+  container.replaceChildren(cards);
 }
 
 function getSettings() {
@@ -117,14 +136,14 @@ function copyShareUrl() {
   });
 }
 
-function escapeHtml(text) {
-  const div = document.createElement('div');
-  div.textContent = text;
-  return div.innerHTML;
-}
-
 window.addEventListener('DOMContentLoaded', () => {
   fetchSelfInfo();
   fetchPeers();
-  setInterval(fetchPeers, 2000);
+  peersRefreshTimer = setInterval(() => {
+    if (!document.hidden) fetchPeers();
+  }, 2000);
+});
+
+window.addEventListener('pagehide', () => {
+  if (peersRefreshTimer !== null) clearInterval(peersRefreshTimer);
 });

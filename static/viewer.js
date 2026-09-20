@@ -55,6 +55,7 @@ function notifySessionClosed() {
 }
 
 window.addEventListener('pagehide', (event) => {
+  releaseControlState();
   // A bfcache navigation keeps this document alive; do not close its session
   // if the page can be restored as-is.
   if (!event.persisted) notifySessionClosed();
@@ -117,21 +118,14 @@ let statsTimer = null;
 let statsUpdateInProgress = false;
 let closing = false;
 let initInProgress = false;
+const pressedKeys = new Map();
+const pressedMouseButtons = new Set();
 
 const TOOLBAR_HIDDEN_KEY = 'lanflow-toolbar-hidden';
 const REVEAL_POSITION_KEY = 'lanflow-toolbar-reveal-position';
 const REVEAL_EDGE_GAP = 10;
 let revealDrag = null;
 let revealWasDragged = false;
-
-// viewer.js is also served directly on the remote host and does not load the
-// dashboard's app.js. Keep the small HTML escaping helper local so monitor
-// names from the Windows display API can be rendered safely.
-function escapeHtml(value) {
-  const element = document.createElement('div');
-  element.textContent = String(value ?? '');
-  return element.innerHTML;
-}
 
 function readLocalStorage(key, fallback = null) {
   try {
@@ -311,16 +305,25 @@ async function loadMonitors() {
     if (!response) throw new Error(errors.join(' | ') || 'no monitor endpoint');
     const data = await response.json();
     const monitors = Array.isArray(data.monitors) ? data.monitors : [];
-    monitorSelect.innerHTML = monitors.map(monitor =>
-      `<option value="${escapeHtml(monitor.id)}">${escapeHtml(monitorLabel(monitor))}</option>`
-    ).join('');
+    const options = document.createDocumentFragment();
+    for (const monitor of monitors) {
+      const option = document.createElement('option');
+      option.value = String(monitor.id ?? '');
+      option.textContent = monitorLabel(monitor);
+      options.append(option);
+    }
+    monitorSelect.replaceChildren(options);
     if (data.selected?.id) monitorSelect.value = data.selected.id;
     selectedMonitorId = monitorSelect.value;
     monitorSelect.disabled = monitors.length <= 1;
   } catch (error) {
     console.warn('Failed to load display monitors:', error);
     const detail = error?.message ? ` (${error.message})` : '';
-    monitorSelect.innerHTML = `<option value="">显示器列表获取失败${detail}</option>`;
+    monitorSelect.replaceChildren();
+    const option = document.createElement('option');
+    option.value = '';
+    option.textContent = `显示器列表获取失败${detail}`;
+    monitorSelect.append(option);
     monitorSelect.title = `页面地址 ${window.location.origin}；目标主机 ${targetOrigin()}；显示器接口不可用${detail}`;
     monitorSelect.disabled = true;
   }
@@ -359,7 +362,10 @@ async function switchMonitor(id) {
     monitorSelect.value = previous;
     selectedMonitorId = previous;
     monitorSelect.disabled = false;
-    showLoading('显示器切换失败', error.message || '请稍后重试');
+    restartWebRTC(
+      '显示器切换失败，正在恢复原显示器...',
+      error.message || '目标显示器未能输出画面，请稍后重试。'
+    );
   }
 }
 
@@ -457,6 +463,7 @@ function closePeerConnection() {
     activeSignalingAbort = null;
   }
   const previousPc = pc;
+  releaseControlState();
   pc = null;
   clearDisconnectedRecovery();
   if (firstFrameTimer !== null) {
@@ -742,14 +749,19 @@ function waitIceGatheringComplete(peer) {
     if (peer.iceGatheringState === 'complete') {
       resolve();
     } else {
+      let timeout = null;
+      const finish = () => {
+        peer.removeEventListener('icegatheringstatechange', check);
+        if (timeout !== null) clearTimeout(timeout);
+        resolve();
+      };
       function check() {
         if (peer.iceGatheringState === 'complete') {
-          peer.removeEventListener('icegatheringstatechange', check);
-          resolve();
+          finish();
         }
       }
       peer.addEventListener('icegatheringstatechange', check);
-      setTimeout(resolve, 1500);
+      timeout = setTimeout(finish, 1500);
     }
   });
 }
@@ -865,6 +877,8 @@ function pointerButton(button) {
 }
 
 function sendMouseButton(button, down, coords = null) {
+  if (down) pressedMouseButtons.add(button);
+  else pressedMouseButtons.delete(button);
   const event = { type: down ? 'mouse_down' : 'mouse_up', button };
   // Keep the button event self-contained. Pointer motion uses an unordered
   // channel, so the host must not depend on that packet arriving first.
@@ -996,6 +1010,7 @@ window.addEventListener('keydown', (e) => {
   if (['Tab', 'F5', 'AltLeft', 'AltRight'].includes(e.code)) {
     e.preventDefault();
   }
+  pressedKeys.set(e.code, e.key);
   sendControl({
     type: 'key_down',
     code: e.code,
@@ -1008,13 +1023,40 @@ window.addEventListener('keydown', (e) => {
 });
 
 window.addEventListener('keyup', (e) => {
-  if (['INPUT', 'SELECT', 'BUTTON', 'TEXTAREA'].includes(e.target?.tagName)) return;
   if (readOnly) return;
+  // A key may be pressed over the video and released after focus moved to a
+  // toolbar control. Always release keys that this viewer previously sent.
+  if (!pressedKeys.has(e.code)) return;
+  pressedKeys.delete(e.code);
   sendControl({
     type: 'key_up',
     code: e.code,
     key: e.key
   });
+});
+
+function releaseControlState() {
+  if (readOnly) return;
+  // Browsers do not guarantee pointerup/keyup when the tab loses focus or a
+  // PeerConnection is rebuilt. Explicit releases prevent stuck modifiers and
+  // stuck drag buttons on the controlled machine.
+  for (const button of pressedMouseButtons) {
+    sendControl({ type: 'mouse_up', button });
+  }
+  pressedMouseButtons.clear();
+  for (const [code, key] of pressedKeys) {
+    sendControl({ type: 'key_up', code, key });
+  }
+  pressedKeys.clear();
+  if (activeTouch) {
+    clearTimeout(activeTouch.longPressTimer);
+    activeTouch = null;
+  }
+}
+
+window.addEventListener('blur', releaseControlState);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) releaseControlState();
 });
 
 function sendSpecial(combo) {

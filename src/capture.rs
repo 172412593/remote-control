@@ -95,6 +95,7 @@ pub struct ScreenCapture {
     frames: watch::Receiver<Arc<RawFrame>>,
     output_config: watch::Sender<(usize, usize)>,
     monitor_config: watch::Sender<MonitorSelection>,
+    active_monitor: watch::Receiver<MonitorSelection>,
     gpu_capture_disabled: Arc<AtomicBool>,
     state: Mutex<CaptureState>,
 }
@@ -116,6 +117,7 @@ impl ScreenCapture {
         let (tx, rx) = watch::channel(blank);
         let (output_config, output_config_rx) = watch::channel((out_w, out_h));
         let (monitor_config, monitor_config_rx) = watch::channel(initial_selection.clone());
+        let (active_monitor_tx, active_monitor) = watch::channel(initial_selection.clone());
         let gpu_capture_disabled = Arc::new(AtomicBool::new(false));
         let state = CaptureState {
             selection: initial_selection.clone(),
@@ -133,6 +135,7 @@ impl ScreenCapture {
                     out_h,
                     output_config_rx,
                     monitor_config_rx,
+                    active_monitor_tx,
                     capture_gpu_disabled,
                     metrics,
                 )
@@ -146,6 +149,7 @@ impl ScreenCapture {
             frames: rx,
             output_config,
             monitor_config,
+            active_monitor,
             gpu_capture_disabled,
             state: Mutex::new(state),
         })
@@ -203,36 +207,90 @@ impl ScreenCapture {
             .unwrap_or_else(|_| fallback_monitor_info())
     }
 
-    pub fn select_monitor(&self, id: &str) -> Result<MonitorInfo> {
-        let monitors = enumerate_monitors()?;
-        let selected = monitors
-            .into_iter()
-            .find(|monitor| {
-                monitor.id == id || monitor.device_name == id || monitor.index.to_string() == id
-            })
-            .ok_or_else(|| anyhow!("display monitor not found: {id}"))?;
+    pub fn validate_monitor(&self, id: &str) -> Result<()> {
+        find_monitor(id).map(|_| ())
+    }
+
+    pub async fn select_monitor(&self, id: &str) -> Result<MonitorInfo> {
+        let selected = find_monitor(id)?;
         let selection = MonitorSelection {
             index: selected.index,
             device_name: selected.device_name.clone(),
         };
-        let requested_output = self
+        let (previous_selection, previous_output, requested_output) = self
             .state
             .lock()
-            .map(|mut state| {
-                state.selection = selection.clone();
-                state.info = selected.clone();
-                output_size(selected.width, selected.height, &state.preset)
+            .map(|state| {
+                (
+                    state.selection.clone(),
+                    output_size(state.info.width, state.info.height, &state.preset),
+                    output_size(selected.width, selected.height, &state.preset),
+                )
             })
             .map_err(|_| anyhow!("capture state is unavailable"))?;
+        if selection == previous_selection {
+            return Ok(selected);
+        }
         let _ = self.output_config.send(requested_output);
         self.monitor_config
-            .send(selection)
+            .send(selection.clone())
             .map_err(|_| anyhow!("capture monitor worker has stopped"))?;
+        let switch_result = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_active_monitor(self.active_monitor.clone(), &selection),
+        )
+        .await;
+        if !matches!(switch_result, Ok(Ok(()))) {
+            // Keep the public selection transactional. If the target output
+            // cannot produce a frame, restore the last confirmed monitor and
+            // dimensions instead of leaving API state ahead of DXGI state.
+            let _ = self.output_config.send(previous_output);
+            let _ = self.monitor_config.send(previous_selection.clone());
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                wait_for_active_monitor(self.active_monitor.clone(), &previous_selection),
+            )
+            .await;
+            return Err(anyhow!(
+                "timed out waiting for the selected display to produce a frame"
+            ));
+        }
+        self.state
+            .lock()
+            .map(|mut state| {
+                state.selection = selection;
+                state.info = selected.clone();
+            })
+            .map_err(|_| anyhow!("capture state is unavailable"))?;
         info!(
-            "DXGI monitor switch requested: {} ({}x{} @ {}Hz)",
+            "DXGI monitor switch confirmed: {} ({}x{} @ {}Hz)",
             selected.device_name, selected.width, selected.height, selected.refresh_rate
         );
         Ok(selected)
+    }
+}
+
+fn find_monitor(id: &str) -> Result<MonitorInfo> {
+    enumerate_monitors()?
+        .into_iter()
+        .find(|monitor| {
+            monitor.id == id || monitor.device_name == id || monitor.index.to_string() == id
+        })
+        .ok_or_else(|| anyhow!("display monitor not found: {id}"))
+}
+
+async fn wait_for_active_monitor(
+    mut active: watch::Receiver<MonitorSelection>,
+    expected: &MonitorSelection,
+) -> Result<()> {
+    loop {
+        if *active.borrow() == *expected {
+            return Ok(());
+        }
+        active
+            .changed()
+            .await
+            .map_err(|_| anyhow!("capture monitor worker has stopped"))?;
     }
 }
 
@@ -360,11 +418,13 @@ fn capture_loop(
     mut out_h: usize,
     mut output_config: watch::Receiver<(usize, usize)>,
     mut monitor_config: watch::Receiver<MonitorSelection>,
+    active_monitor: watch::Sender<MonitorSelection>,
     gpu_capture_disabled: Arc<AtomicBool>,
     metrics: Arc<Metrics>,
 ) {
     let mut active_selection = initial_selection.clone();
     let mut pending_selection = initial_selection;
+    let mut reported_selection = active_selection.clone();
     let mut duplication = None;
     let mut staging = None;
     let mut shared_context = None;
@@ -431,13 +491,14 @@ fn capture_loop(
         let result = duplication
             .as_mut()
             .expect("DXGI duplication session missing")
-            .acquire_next_frame(16);
+            // 16 ms is slightly shorter than a 60 Hz refresh interval
+            // (16.67 ms), which can turn a harmless early timeout plus the
+            // old 2 ms sleep into a missed refresh. A 20 ms wait still keeps
+            // monitor switches responsive while avoiding that cadence hole.
+            .acquire_next_frame(20);
         let mut frame = match result {
             Ok(frame) => frame,
-            Err(DxgiError::Timeout) => {
-                thread::sleep(Duration::from_millis(2));
-                continue;
-            }
+            Err(DxgiError::Timeout) => continue,
             Err(DxgiError::AccessLost) => {
                 warn!("DXGI duplication access lost; rebuilding capture session");
                 // Do not call recreate_options() on the failed duplication.
@@ -501,6 +562,10 @@ fn capture_loop(
                 .is_err()
             {
                 return;
+            }
+            if reported_selection != active_selection {
+                let _ = active_monitor.send(active_selection.clone());
+                reported_selection = active_selection.clone();
             }
             metrics.record_capture(capture_started.elapsed());
             continue;
@@ -570,6 +635,10 @@ fn capture_loop(
             .is_err()
         {
             return;
+        }
+        if reported_selection != active_selection {
+            let _ = active_monitor.send(active_selection.clone());
+            reported_selection = active_selection.clone();
         }
         metrics.record_capture(capture_started.elapsed());
     }
@@ -822,7 +891,10 @@ pub fn cursor_position(bounds: MonitorBounds) -> CursorPosition {
 
 #[cfg(test)]
 mod tests {
-    use super::{ResizePlan, half_to_f32, output_size, rgba16f_to_bgra8};
+    use super::{
+        MonitorSelection, ResizePlan, half_to_f32, output_size, rgba16f_to_bgra8,
+        wait_for_active_monitor,
+    };
 
     #[test]
     fn presets_cap_vertical_resolution_without_distorting_aspect_ratio() {
@@ -858,5 +930,26 @@ mod tests {
         );
         assert_eq!(half_to_f32(0x3c00), 1.0);
         assert_eq!(half_to_f32(0x3800), 0.5);
+    }
+
+    #[tokio::test]
+    async fn monitor_switch_waits_for_the_requested_capture_source() {
+        let first = MonitorSelection {
+            index: 1,
+            device_name: r"\\.\DISPLAY1".to_owned(),
+        };
+        let second = MonitorSelection {
+            index: 2,
+            device_name: r"\\.\DISPLAY2".to_owned(),
+        };
+        let (tx, rx) = tokio::sync::watch::channel(first);
+        let waiter = tokio::spawn({
+            let expected = second.clone();
+            async move { wait_for_active_monitor(rx, &expected).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        tx.send(second).expect("monitor waiter remains alive");
+        waiter.await.expect("monitor waiter task").unwrap();
     }
 }

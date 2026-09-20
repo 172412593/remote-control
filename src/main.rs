@@ -19,7 +19,7 @@ use log::{error, info};
 use rtc::interceptor::Registry;
 use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -375,6 +375,8 @@ impl PeerConnectionEventHandler for PeerHandler {
         let input = Arc::clone(&self.input);
         self.runtime.spawn(Box::pin(async move {
             let mut last_pointer_sequence: i64 = -1;
+            let mut pressed_keys = HashMap::<String, String>::new();
+            let mut pressed_buttons = HashSet::<String>::new();
             while let Some(event) = data_channel.poll().await {
                 match event {
                     DataChannelEvent::OnMessage(message) => {
@@ -392,11 +394,72 @@ impl PeerConnectionEventHandler for PeerHandler {
                                 last_pointer_sequence = sequence;
                             }
                         }
+                        if label == "control" {
+                            let event_type = value
+                                .get("type")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default();
+                            match event_type {
+                                "key_down" => {
+                                    if let Some(code) = value
+                                        .get("code")
+                                        .and_then(serde_json::Value::as_str)
+                                    {
+                                        let key = value
+                                            .get("key")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or_default();
+                                        pressed_keys.insert(code.to_owned(), key.to_owned());
+                                    }
+                                }
+                                "key_up" => {
+                                    if let Some(code) = value
+                                        .get("code")
+                                        .and_then(serde_json::Value::as_str)
+                                    {
+                                        pressed_keys.remove(code);
+                                    }
+                                }
+                                "mouse_down" => {
+                                    if let Some(button) = value
+                                        .get("button")
+                                        .and_then(serde_json::Value::as_str)
+                                    {
+                                        pressed_buttons.insert(button.to_owned());
+                                    }
+                                }
+                                "mouse_up" => {
+                                    if let Some(button) = value
+                                        .get("button")
+                                        .and_then(serde_json::Value::as_str)
+                                    {
+                                        pressed_buttons.remove(button);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         input.handle_event(&value);
                     }
-                    DataChannelEvent::OnClose => break,
+                    DataChannelEvent::OnClose | DataChannelEvent::OnError => break,
                     _ => {}
                 }
+            }
+            // A browser can disappear before its keyup/pointerup packet is
+            // delivered. Release anything observed on this channel so a lost
+            // tab cannot leave Alt/Ctrl or a drag button stuck on the host.
+            for (code, key) in pressed_keys {
+                input.handle_event(&serde_json::json!({
+                    "type": "key_up",
+                    "code": code,
+                    "key": key,
+                }));
+            }
+            for button in pressed_buttons {
+                input.handle_event(&serde_json::json!({
+                    "type": "mouse_up",
+                    "button": button,
+                }));
             }
         }));
     }
@@ -566,17 +629,16 @@ async fn api_select_monitor(
     Json(request): Json<MonitorRequest>,
 ) -> Result<Json<MonitorResponse>, (StatusCode, String)> {
     let _offer_guard = state.offer_gate.lock().await;
-    let selected = state
-        .capture
-        .select_monitor(request.id.trim())
-        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+    let monitor_id = request.id.trim();
     state
-        .input
-        .set_monitor(selected.x, selected.y, selected.width, selected.height);
+        .capture
+        .validate_monitor(monitor_id)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
 
     // A monitor switch changes the encoded frame dimensions and the DXGI
-    // source. Restart the active peer so the browser receives a clean H.264
-    // sequence instead of trying to decode a mid-stream resolution change.
+    // source. Stop every old encoder before requesting the new source. This
+    // prevents an optimized capture path from feeding a new monitor texture
+    // into an encoder that was configured with the old monitor dimensions.
     let peers = {
         let mut connections = state.connections.lock().expect("connection list poisoned");
         connections
@@ -593,6 +655,18 @@ async fn api_select_monitor(
     for (_, lifecycle) in peers {
         let _ = tokio::time::timeout(Duration::from_secs(2), lifecycle.wait_stopped()).await;
     }
+
+    // Do not acknowledge the HTTP request until the capture worker has opened
+    // the target output and published its first frame. The browser can then
+    // create the replacement encoder against one confirmed set of dimensions.
+    let selected = state
+        .capture
+        .select_monitor(monitor_id)
+        .await
+        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+    state
+        .input
+        .set_monitor(selected.x, selected.y, selected.width, selected.height);
 
     let mut monitors = capture::enumerate_monitors().unwrap_or_default();
     if monitors.is_empty() {
